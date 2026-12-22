@@ -1,390 +1,215 @@
-"""Tests for the read-only clinical query linter."""
+"""Tests for the CDI query wording lint. All query text is synthetic."""
 
 from __future__ import annotations
 
+import dataclasses
 import logging
-import re
 
 import pytest
 
 from openmed.clinical.cdi import (
     ERROR,
-    INFO,
     QUERY_LINT_RULE_IDS,
-    RULE_CONTROL_CHARACTER,
-    RULE_EMPTY_QUERY,
-    RULE_INVISIBLE_CHARACTER,
-    RULE_SURROUNDING_WHITESPACE,
-    RULE_TEMPLATE_PLACEHOLDER,
-    RULE_UNBALANCED_BRACKET,
-    RULE_UNBALANCED_QUOTE,
+    QUERY_LINT_RULE_SET_VERSION,
+    RULE_LEADING_PHRASING,
+    RULE_PAYMENT_TERM,
+    RULE_YES_NO_WITHOUT_OPTIONS,
     WARNING,
-    QueryLintFinding,
     lint_query_text,
 )
 
-
-def _spans(findings: list[QueryLintFinding]) -> list[tuple[str, int, int]]:
-    return [(finding.rule_id, finding.start, finding.end) for finding in findings]
-
-
-# --------------------------------------------------------------------------
-# Clean input and rule catalogue
-# --------------------------------------------------------------------------
-
-
-def test_clean_query_returns_empty_list():
-    text = 'chest pain \u201cacute onset\u201d (left side) [ICD-10] "no fever"'
-
-    assert lint_query_text(text) == []
+NEUTRAL_QUERY = """\
+Hemoglobin fell from 13.1 to 8.2 after surgery and two units were transfused.
+Based on your clinical judgment, what diagnosis best explains these findings?
+- Acute blood loss anemia
+- Expected postoperative change
+- Other (please specify)
+- Unable to determine
+"""
 
 
-def test_tabs_and_newlines_inside_query_are_clean():
-    text = "dyspnea on exertion\n\twith orthopnea\r\nno edema"
-
-    assert lint_query_text(text) == []
-
-
-def test_rule_ids_are_versioned_and_unique():
-    assert len(set(QUERY_LINT_RULE_IDS)) == len(QUERY_LINT_RULE_IDS)
-    for rule_id in QUERY_LINT_RULE_IDS:
-        assert re.fullmatch(r"ql/1/[a-z]+(?:-[a-z]+)*", rule_id)
+def _hits(text: str, rule_id: str) -> list[str]:
+    return [
+        text[finding.start : finding.end]
+        for finding in lint_query_text(text)
+        if finding.rule_id == rule_id
+    ]
 
 
-# --------------------------------------------------------------------------
-# Empty and whitespace-only queries
-# --------------------------------------------------------------------------
+def test_reimbursement_is_reported_at_its_offsets() -> None:
+    text = "Added specificity would improve reimbursement for this stay."
 
+    (finding,) = lint_query_text(text)
 
-def test_empty_string_is_an_error():
-    findings = lint_query_text("")
-
-    assert len(findings) == 1
-    finding = findings[0]
-    assert finding.rule_id == RULE_EMPTY_QUERY
+    assert finding.rule_id == RULE_PAYMENT_TERM
     assert finding.severity == ERROR
-    assert (finding.start, finding.end) == (0, 0)
+    assert (finding.start, finding.end) == (32, 45)
+    assert text[finding.start : finding.end] == "reimbursement"
 
 
-def test_whitespace_only_query_spans_whole_text():
-    text = " \t\n  "
+@pytest.mark.parametrize(
+    "term",
+    [
+        "DRG",
+        "MS-DRG",
+        "drgs",
+        "reimbursed",
+        "hierarchical condition category",
+        "risk adjustment",
+        "case-mix index",
+        "payment",
+        "revenue",
+    ],
+)
+def test_payment_terms_are_errors(term: str) -> None:
+    text = f"This affects the {term} of the stay."
 
-    findings = lint_query_text(text)
-
-    # Edge whitespace is not reported twice for a whitespace-only query.
-    assert _spans(findings) == [(RULE_EMPTY_QUERY, 0, len(text))]
-    assert findings[0].severity == ERROR
-
-
-def test_whitespace_control_character_is_also_reported_as_control():
-    # str.isspace() treats U+001F as whitespace, but it is still a control code.
-    text = "\x1f"
-
-    findings = lint_query_text(text)
-
-    assert _spans(findings) == [
-        (RULE_CONTROL_CHARACTER, 0, 1),
-        (RULE_EMPTY_QUERY, 0, 1),
-    ]
-
-
-# --------------------------------------------------------------------------
-# Control and invisible characters
-# --------------------------------------------------------------------------
+    assert _hits(text, RULE_PAYMENT_TERM) == [term]
+    assert lint_query_text(text)[0].severity == ERROR
 
 
-def test_control_characters_are_reported_as_one_run():
-    text = "fever\x00\x07 chills"
+@pytest.mark.parametrize("term", ["HCC", "HCCs", "RAF"])
+def test_ambiguous_abbreviations_are_warnings(term: str) -> None:
+    (finding,) = lint_query_text(f"The note lists {term} here.")
 
-    findings = lint_query_text(text)
-
-    assert _spans(findings) == [(RULE_CONTROL_CHARACTER, 5, 7)]
-    assert findings[0].severity == ERROR
-
-
-def test_c1_control_character_is_reported():
-    text = "cough\x85today"
-
-    findings = lint_query_text(text)
-
-    assert _spans(findings) == [(RULE_CONTROL_CHARACTER, 5, 6)]
+    assert finding.rule_id == RULE_PAYMENT_TERM
+    assert finding.severity == WARNING
 
 
-def test_invisible_format_characters_are_warnings():
-    text = "hyper\u200btension and \u202eoverride"
-
-    findings = lint_query_text(text)
-
-    assert _spans(findings) == [
-        (RULE_INVISIBLE_CHARACTER, 5, 6),
-        (RULE_INVISIBLE_CHARACTER, text.index("\u202e"), text.index("\u202e") + 1),
-    ]
-    assert {finding.severity for finding in findings} == {WARNING}
-
-
-def test_joiner_characters_in_script_and_emoji_text_are_clean():
-    # ZWNJ is required in Persian; ZWJ joins emoji sequences.
-    text = "\u0645\u06cc\u200c\u0634\u0648\u062f \U0001f469\u200d\u2695\ufe0f"
-
+@pytest.mark.parametrize(
+    "text", ["BRAF testing was sent.", "The raft was repaired.", "Repayments ended."]
+)
+def test_payment_terms_match_whole_words_only(text: str) -> None:
     assert lint_query_text(text) == []
 
 
-def test_trailing_whitespace_control_is_reported_once_as_control():
-    text = "sepsis\x1f"
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Please document sepsis.",
+        "Please document acute kidney injury in the next note.",
+        "please  document the malnutrition.",
+        "Please document a diagnosis of sepsis.",
+    ],
+)
+def test_please_document_with_a_diagnosis_is_leading(text: str) -> None:
+    (hit,) = _hits(text, RULE_LEADING_PHRASING)
 
-    findings = lint_query_text(text)
-
-    assert _spans(findings) == [(RULE_CONTROL_CHARACTER, 6, 7)]
-
-
-# --------------------------------------------------------------------------
-# Quotes
-# --------------------------------------------------------------------------
-
-
-def test_unclosed_straight_quote_points_at_last_quote():
-    text = 'history of "myocardial infarction'
-
-    findings = lint_query_text(text)
-
-    start = text.index('"')
-    assert _spans(findings) == [(RULE_UNBALANCED_QUOTE, start, start + 1)]
-    assert findings[0].severity == WARNING
+    assert hit.lower().split() == ["please", "document"]
 
 
-def test_odd_straight_quotes_flag_only_the_unpaired_one():
-    text = '"chest pain" and "fever'
-
-    findings = lint_query_text(text)
-
-    last = text.rindex('"')
-    assert _spans(findings) == [(RULE_UNBALANCED_QUOTE, last, last + 1)]
-
-
-def test_unclosed_curly_quote_is_reported():
-    text = "rule out \u201cpulmonary embolism"
-
-    findings = lint_query_text(text)
-
-    start = text.index("\u201c")
-    assert _spans(findings) == [(RULE_UNBALANCED_QUOTE, start, start + 1)]
-
-
-def test_stray_closing_curly_quote_is_reported():
-    text = "sepsis\u201d criteria"
-
-    findings = lint_query_text(text)
-
-    assert _spans(findings) == [(RULE_UNBALANCED_QUOTE, 6, 7)]
-
-
-# --------------------------------------------------------------------------
-# Brackets
-# --------------------------------------------------------------------------
-
-
-def test_unclosed_bracket_is_reported():
-    text = "anemia (iron deficiency"
-
-    findings = lint_query_text(text)
-
-    start = text.index("(")
-    assert _spans(findings) == [(RULE_UNBALANCED_BRACKET, start, start + 1)]
-    assert findings[0].severity == WARNING
-
-
-def test_unmatched_closing_bracket_is_reported():
-    text = "CHF] exacerbation"
-
-    findings = lint_query_text(text)
-
-    assert _spans(findings) == [(RULE_UNBALANCED_BRACKET, 3, 4)]
-
-
-def test_mismatched_bracket_reports_closer_and_unclosed_opener():
-    text = "(pneumonia]"
-
-    findings = lint_query_text(text)
-
-    assert _spans(findings) == [
-        (RULE_UNBALANCED_BRACKET, 0, 1),
-        (RULE_UNBALANCED_BRACKET, 10, 11),
-    ]
-
-
-def test_angle_brackets_are_not_treated_as_brackets():
-    text = "HbA1c > 7 and eGFR < 60"
-
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Please document the clinical significance of this finding.",
+        "Please document your clinical judgment.",
+        "Please document whether a related condition was treated.",
+        "Please document the type and acuity of the anemia.",
+        "Please document the diagnosis being treated.",
+        "Please document.",
+    ],
+)
+def test_open_ended_requests_are_not_leading(text: str) -> None:
     assert lint_query_text(text) == []
 
 
-# --------------------------------------------------------------------------
-# Template placeholders
-# --------------------------------------------------------------------------
+@pytest.mark.parametrize(
+    ("text", "phrase"),
+    [
+        ("Do you agree that the patient has sepsis?", "Do you agree"),
+        ("Would you agree with malnutrition?", "Would you agree"),
+        ("Don\u2019t you agree this is sepsis?", "Don\u2019t you agree"),
+        ("Can you confirm that this is sepsis?", "Can you confirm that"),
+        ("Please confirm that this is sepsis.", "Please confirm that"),
+    ],
+)
+def test_requests_to_agree_are_leading(text: str, phrase: str) -> None:
+    assert _hits(text, RULE_LEADING_PHRASING) == [phrase]
+    assert _hits(text, RULE_YES_NO_WITHOUT_OPTIONS) == []
 
 
-def test_double_brace_placeholder_is_an_error():
-    text = "notes for {{ patient_name }} with sepsis"
-
-    findings = lint_query_text(text)
-
-    start = text.index("{{")
-    end = text.index("}}") + 2
-    assert _spans(findings) == [(RULE_TEMPLATE_PLACEHOLDER, start, end)]
-    assert findings[0].severity == ERROR
-
-
-def test_dollar_brace_placeholder_is_reported():
-    text = "admitted on ${admit_date}"
-
-    findings = lint_query_text(text)
-
-    start = text.index("$")
-    assert _spans(findings) == [(RULE_TEMPLATE_PLACEHOLDER, start, len(text))]
+@pytest.mark.parametrize(
+    ("text", "question"),
+    [
+        ("Does the patient have sepsis?", "Does the patient have sepsis?"),
+        ("Lactate was 4.1. Is this sepsis?", "Is this sepsis?"),
+        ("Given the labs, is this sepsis?", "is this sepsis?"),
+        ("Is this sepsis, yes or no?", "Is this sepsis, yes or no?"),
+        ("Is this sepsis?\n- Yes\n- No", "Is this sepsis?"),
+        ("Is this sepsis?\n[ ] Yes\n[ ] No", "Is this sepsis?"),
+        ("Does the patient\nhave sepsis?", "Does the patient\nhave sepsis?"),
+    ],
+)
+def test_closed_questions_are_reported(text: str, question: str) -> None:
+    assert _hits(text, RULE_YES_NO_WITHOUT_OPTIONS) == [question]
 
 
-def test_angle_placeholder_is_reported():
-    text = "<<DIAGNOSIS>> severity"
-
-    findings = lint_query_text(text)
-
-    assert _spans(findings) == [(RULE_TEMPLATE_PLACEHOLDER, 0, 13)]
-
-
-def test_single_brace_format_field_is_reported():
-    text = "creatinine trend for {mrn}"
-
-    findings = lint_query_text(text)
-
-    start = text.index("{")
-    assert _spans(findings) == [(RULE_TEMPLATE_PLACEHOLDER, start, len(text))]
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Is this sepsis?\n- Yes\n- No\n- Other\n- Unable to determine",
+        "Is this sepsis? Yes / No / Clinically undetermined",
+        "Is the anemia due to blood loss or chronic disease?",
+        "Is a related diagnosis present?\n1. Sepsis\n2. Localized infection",
+        "Can you clarify the type of anemia?",
+        "What condition, if any, is being treated?",
+    ],
+)
+def test_questions_with_options_are_clear(text: str) -> None:
+    assert lint_query_text(text) == []
 
 
-def test_unterminated_placeholder_is_left_to_bracket_rule():
-    text = "visit {{encounter"
+def test_options_belong_to_the_question_before_them() -> None:
+    text = "Is this sepsis? Is it resolved?\n- Yes\n- No\n- Other"
 
-    rule_ids = {finding.rule_id for finding in lint_query_text(text)}
-
-    assert rule_ids == {RULE_UNBALANCED_BRACKET}
+    assert _hits(text, RULE_YES_NO_WITHOUT_OPTIONS) == ["Is this sepsis?"]
 
 
-# --------------------------------------------------------------------------
-# Surrounding whitespace
-# --------------------------------------------------------------------------
+def test_neutral_multiple_choice_query_is_clear() -> None:
+    assert lint_query_text(NEUTRAL_QUERY) == []
 
 
-def test_leading_and_trailing_whitespace_are_info():
-    text = "  sepsis \n"
-
-    findings = lint_query_text(text)
-
-    assert _spans(findings) == [
-        (RULE_SURROUNDING_WHITESPACE, 0, 2),
-        (RULE_SURROUNDING_WHITESPACE, 8, len(text)),
-    ]
-    assert {finding.severity for finding in findings} == {INFO}
-
-
-# --------------------------------------------------------------------------
-# Offset correctness with non-ASCII text
-# --------------------------------------------------------------------------
-
-
-def test_offsets_count_code_points_after_multibyte_characters():
-    # Accented, CJK and astral (non-BMP) characters precede every span.
-    text = "caf\u00e9 \u75bc\u75db \U0001fa7a \u201cna\u00efve {{dx}} (\x01"
+def test_findings_carry_rule_ids_and_version_in_text_order() -> None:
+    text = "Is this sepsis? Please document sepsis to support the DRG."
 
     findings = lint_query_text(text)
 
-    assert [text[finding.start : finding.end] for finding in findings] == [
-        "\u201c",
-        "{{dx}}",
-        "(",
-        "\x01",
-    ]
     assert [finding.rule_id for finding in findings] == [
-        RULE_UNBALANCED_QUOTE,
-        RULE_TEMPLATE_PLACEHOLDER,
-        RULE_UNBALANCED_BRACKET,
-        RULE_CONTROL_CHARACTER,
+        RULE_YES_NO_WITHOUT_OPTIONS,
+        RULE_LEADING_PHRASING,
+        RULE_PAYMENT_TERM,
     ]
+    assert {finding.rule_id for finding in findings} == set(QUERY_LINT_RULE_IDS)
+    assert {finding.rule_set_version for finding in findings} == {
+        QUERY_LINT_RULE_SET_VERSION
+    }
+    assert findings == lint_query_text(text)
 
 
-def test_offsets_are_not_shifted_by_decomposed_characters():
-    # NFD "e" + combining acute stays two code points; the text is not normalised.
-    text = "cafe\u0301 ${x}"
+def test_offsets_count_characters_not_bytes() -> None:
+    text = "Se\u00f1or \U0001f600: the DRG changed."
 
-    findings = lint_query_text(text)
-
-    assert _spans(findings) == [(RULE_TEMPLATE_PLACEHOLDER, 6, 10)]
-    assert text[6:10] == "${x}"
+    assert _hits(text, RULE_PAYMENT_TERM) == ["DRG"]
 
 
-# --------------------------------------------------------------------------
-# Ordering and determinism
-# --------------------------------------------------------------------------
+def test_query_text_is_not_logged_printed_or_echoed(
+    caplog: pytest.LogCaptureFixture, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with caplog.at_level(logging.DEBUG):
+        (finding,) = lint_query_text("Zyxgloss changes the DRG.")
 
-
-def test_findings_are_ordered_by_start_then_rule_id():
-    text = ' "{{x}} (\x00\u200b '
-
-    findings = lint_query_text(text)
-
-    keys = [(finding.start, finding.rule_id) for finding in findings]
-    assert keys == sorted(keys)
-    assert findings[0].rule_id == RULE_SURROUNDING_WHITESPACE
-
-
-def test_ties_on_start_are_broken_by_rule_id():
-    findings = lint_query_text("\x1c")
-
-    assert [finding.rule_id for finding in findings] == sorted(
-        [RULE_CONTROL_CHARACTER, RULE_EMPTY_QUERY]
-    )
-
-
-def test_linting_is_deterministic():
-    text = '\u200b(fever "{{x}}\x00 ]'
-
-    first = lint_query_text(text)
-    second = lint_query_text(text)
-
-    assert first == second
-    assert len(first) > 1
-
-
-# --------------------------------------------------------------------------
-# Read-only contract and boundary validation
-# --------------------------------------------------------------------------
-
-
-def test_input_text_is_unchanged_and_never_echoed(caplog, capsys):
-    text = ' sentinel "probe {{mrn}} (\x00 '
-    snapshot = "".join(list(text))
-    caplog.set_level(logging.DEBUG)
-
-    findings = lint_query_text(text)
-
-    assert text == snapshot
-    assert findings
-    for finding in findings:
-        assert "sentinel" not in finding.message
-        assert "probe" not in finding.message
     assert caplog.records == []
-    captured = capsys.readouterr()
-    assert captured.out == ""
-    assert captured.err == ""
+    assert capsys.readouterr() == ("", "")
+    assert "Zyxgloss" not in repr(finding)
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        finding.start = 0  # type: ignore[misc]
 
 
-def test_findings_are_immutable():
-    finding = lint_query_text("")[0]
-
-    with pytest.raises(AttributeError):
-        finding.start = 5  # type: ignore[misc]
+@pytest.mark.parametrize("text", ["", "   \n"])
+def test_blank_text_has_no_findings(text: str) -> None:
+    assert lint_query_text(text) == []
 
 
-def test_non_string_input_raises_type_error():
+def test_non_string_input_is_rejected() -> None:
     with pytest.raises(TypeError, match="text must be a string"):
         lint_query_text(None)  # type: ignore[arg-type]
-    with pytest.raises(TypeError, match="text must be a string"):
-        lint_query_text(b"fever")  # type: ignore[arg-type]
