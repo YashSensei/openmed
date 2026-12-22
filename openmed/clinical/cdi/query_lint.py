@@ -1,82 +1,124 @@
-"""Read-only lint checks for clinical query text (issue #4663).
+"""Deterministic lint for provider query wording (issue #4663).
 
-Clinical query text handed to retrieval or CDI helpers is used as-is, so a
-caller cannot tell a clean query from one that still carries an unresolved
-template placeholder, an unbalanced quote or a stray control character. This
-module reports such problems as findings without touching the text: it never
-rewrites, normalises, strips or logs the query, and every finding points back
-into the original string with half-open character offsets.
+A compliant clinical documentation integrity (CDI) query must not steer the
+provider toward a diagnosis or mention payment, per the AHIMA/ACDIS compliant
+query practice brief. This module reports wording that breaks those rules, using
+a small versioned rule set:
 
-Each rule has a versioned id of the form ``ql/1/<rule>``. The version segment
-changes only when a rule's meaning changes, so callers can pin behaviour. The
-checks are deterministic and offline, and findings never echo the query text.
+* ``payment-term``: payment or risk-score vocabulary, such as ``DRG``.
+* ``leading-phrasing``: wording that supplies the answer, such as
+  ``please document`` followed by a diagnosis.
+* ``yes-no-without-options``: a yes or no question with no other options.
+
+The rules match surface wording only. They are a drafting aid and do not decide
+whether a query is compliant. The text is never rewritten, logged or stored, and
+findings carry offsets and fixed messages, never excerpts of the query.
 """
 
 from __future__ import annotations
 
 import re
-import unicodedata
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 
-Severity = str  # "error" | "warning" | "info"
+QUERY_LINT_RULE_SET_VERSION = "1.0.0"
+
+Severity = str  # "error" | "warning"
 
 ERROR: Severity = "error"
 WARNING: Severity = "warning"
-INFO: Severity = "info"
 
-RULE_EMPTY_QUERY = "ql/1/empty-query"
-RULE_CONTROL_CHARACTER = "ql/1/control-character"
-RULE_INVISIBLE_CHARACTER = "ql/1/invisible-character"
-RULE_UNBALANCED_QUOTE = "ql/1/unbalanced-quote"
-RULE_UNBALANCED_BRACKET = "ql/1/unbalanced-bracket"
-RULE_TEMPLATE_PLACEHOLDER = "ql/1/template-placeholder"
-RULE_SURROUNDING_WHITESPACE = "ql/1/surrounding-whitespace"
+RULE_PAYMENT_TERM = "payment-term"
+RULE_LEADING_PHRASING = "leading-phrasing"
+RULE_YES_NO_WITHOUT_OPTIONS = "yes-no-without-options"
 
 QUERY_LINT_RULE_IDS: tuple[str, ...] = (
-    RULE_EMPTY_QUERY,
-    RULE_CONTROL_CHARACTER,
-    RULE_INVISIBLE_CHARACTER,
-    RULE_UNBALANCED_QUOTE,
-    RULE_UNBALANCED_BRACKET,
-    RULE_TEMPLATE_PLACEHOLDER,
-    RULE_SURROUNDING_WHITESPACE,
+    RULE_PAYMENT_TERM,
+    RULE_LEADING_PHRASING,
+    RULE_YES_NO_WITHOUT_OPTIONS,
 )
 
-# Tab, line feed and carriage return are ordinary layout in pasted notes.
-_ALLOWED_CONTROL_CHARACTERS: frozenset[str] = frozenset({"\t", "\n", "\r"})
-
-# Zero-width non-joiner and joiner are required in Persian, Indic scripts and
-# emoji sequences, so they are not reported as invisible characters.
-_ALLOWED_FORMAT_CHARACTERS: frozenset[str] = frozenset(
-    {"\u200c", "\u200d"}
+_PAYMENT_RE = re.compile(
+    r"\b(?:"
+    r"(?:(?:MS|APR)-)?DRGs?"
+    r"|diagnosis[- ]related\s+groups?"
+    r"|reimburs(?:e|es|ed|able|ements?|ing)"
+    r"|hierarchical\s+condition\s+categor(?:y|ies)"
+    r"|risk[- ]adjustment"
+    r"|case[- ]mix\s+index"
+    r"|payments?"
+    r"|revenue"
+    r")\b",
+    re.IGNORECASE,
 )
 
-_BRACKET_PAIRS: dict[str, str] = {")": "(", "]": "[", "}": "{"}
-_OPENING_BRACKETS: frozenset[str] = frozenset(_BRACKET_PAIRS.values())
+# These abbreviations also have clinical meanings (HCC is hepatocellular
+# carcinoma, RAF a kinase), so they match in upper case only and as a warning.
+_AMBIGUOUS_PAYMENT_RE = re.compile(r"\b(?:HCCs?|RAF)\b")
 
-_STRAIGHT_QUOTE = '"'
-_CURLY_OPEN_QUOTE = "\u201c"
-_CURLY_CLOSE_QUOTE = "\u201d"
-
-# Unrendered template syntax: ``{{ name }}``, ``${name}``, ``<<NAME>>`` and a
-# bare ``{name}`` format field. Alternatives are tried left to right at each
-# offset, so the double-brace form wins over the single-brace field.
-_PLACEHOLDER_RE = re.compile(
-    r"\{\{[^{}\r\n]*\}\}"
-    r"|\$\{[^{}\r\n]*\}"
-    r"|<<\s*[A-Za-z_][\w.]*\s*>>"
-    r"|\{[A-Za-z_][\w.]*\}"
+_AGREEMENT_RE = re.compile(
+    r"\b(?:"
+    r"(?:do|would|don['\u2019]t|wouldn['\u2019]t)\s+you\s+(?:not\s+)?agree\b"
+    r"|(?:(?:can|could|would|will)\s+you\s+(?:please\s+)?|please\s+)"
+    r"confirm\s+that\b"
+    r")",
+    re.IGNORECASE,
 )
+
+# "Please document" is leading only when a diagnosis follows. Rather than bundle
+# a diagnosis list, the rule skips the openings an open-ended request uses.
+_PLEASE_DOCUMENT_RE = re.compile(
+    r"\bplease\s+document\b(?=\s+(?:(?:the|a|an)\s+)?(?P<next>[^\W\d_]+))",
+    re.IGNORECASE,
+)
+_DIAGNOSIS_OF_RE = re.compile(r"\s+(?:(?:the|a|an)\s+)?diagnosis\s+of\b", re.IGNORECASE)
+_OPEN_REQUEST_WORDS: frozenset[str] = frozenset(
+    """
+    acuity additional all any appropriate as associated based below cause causes
+    clarification clinical clinically condition conditions diagnoses diagnosis
+    etiology findings further how if in indication more most one other rationale
+    reason relevant response severity significance specificity stage status
+    suspected type underlying what when whether which why your
+    """.split()
+)
+
+_AUXILIARY = r"(?:is|are|was|were|does|do|did|has|have|had|can|could|should|would|will)"
+# "Can you clarify ..." asks for free text, so it is not a yes or no question.
+_OPEN_REQUEST = (
+    r"(?:can|could|would|will)\s+you\s+(?:please\s+)?(?:further\s+)?"
+    r"(?:clarify|describe|document|explain|indicate|provide|specify)\b"
+)
+# "Do you agree" already has its own finding.
+_YES_NO_OPENER_RE = re.compile(
+    rf"(?:^|[,:;\n])\s*(?P<opener>(?!{_OPEN_REQUEST})(?!{_AGREEMENT_RE.pattern})"
+    rf"{_AUXILIARY}\b)",
+    re.IGNORECASE,
+)
+_WH_OPENER_RE = re.compile(
+    r"\s*(?:what|when|where|which|who|whose|why|how)\b", re.IGNORECASE
+)
+_QUESTION_BREAK_RE = re.compile(r"[.!?](?=\s)|\n\s*\n")
+_YES_OR_NO_RE = re.compile(r"\byes\s*(?:/|,|\bor\b)\s*no\b", re.IGNORECASE)
+_OR_RE = re.compile(r"\bor\b", re.IGNORECASE)
+_OTHER_OPTION_RE = re.compile(
+    r"\b(?:other|undetermined|unable\s+to\s+determine|cannot\s+be\s+determined"
+    r"|unknown|none\s+of\s+the\s+above)\b",
+    re.IGNORECASE,
+)
+_LIST_ITEM_RE = re.compile(
+    r"^[ \t]*(?:[-*\u2022\u2610]|\[[ xX]?\]|\(?[A-Za-z0-9][.)])[ \t]*(?P<item>\S.*)$",
+    re.MULTILINE,
+)
+_YES_NO_ITEM_RE = re.compile(r"(?:\[[ xX]?\]\s*)?(?:yes|no)\b\W*$", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
 class QueryLintFinding:
-    """One problem detected in a query string.
+    """One wording problem found in a query.
 
-    ``start`` / ``end`` are half-open character offsets into the exact string
-    passed to :func:`lint_query_text`. ``message`` is a fixed per-rule
-    description and never contains any of the query text.
+    ``start`` and ``end`` are half-open character offsets into the exact string
+    passed to :func:`lint_query_text`. ``message`` is fixed per rule and never
+    contains query text.
     """
 
     rule_id: str
@@ -84,245 +126,110 @@ class QueryLintFinding:
     start: int
     end: int
     message: str
+    rule_set_version: str = QUERY_LINT_RULE_SET_VERSION
 
 
-def _runs(text: str, predicate: Callable[[str], bool]) -> Iterator[tuple[int, int]]:
-    """Yield ``(start, end)`` for each maximal run of matching characters."""
-
-    run_start: int | None = None
-    for index, char in enumerate(text):
-        if predicate(char):
-            if run_start is None:
-                run_start = index
-        elif run_start is not None:
-            yield run_start, index
-            run_start = None
-    if run_start is not None:
-        yield run_start, len(text)
+def _findings(
+    matches: Iterable[re.Match[str]], rule_id: str, severity: Severity, message: str
+) -> list[QueryLintFinding]:
+    return [
+        QueryLintFinding(rule_id, severity, match.start(), match.end(), message)
+        for match in matches
+    ]
 
 
-def _is_disallowed_control(char: str) -> bool:
+def _check_payment_terms(text: str) -> list[QueryLintFinding]:
+    return _findings(
+        _PAYMENT_RE.finditer(text),
+        RULE_PAYMENT_TERM,
+        ERROR,
+        "query mentions payment or risk scoring",
+    ) + _findings(
+        _AMBIGUOUS_PAYMENT_RE.finditer(text),
+        RULE_PAYMENT_TERM,
+        WARNING,
+        "query uses an abbreviation that can refer to risk scoring",
+    )
+
+
+def _names_a_diagnosis(match: re.Match[str]) -> bool:
     return (
-        unicodedata.category(char) == "Cc" and char not in _ALLOWED_CONTROL_CHARACTERS
+        match["next"].lower() not in _OPEN_REQUEST_WORDS
+        or _DIAGNOSIS_OF_RE.match(match.string, match.end()) is not None
     )
 
 
-def _is_invisible_format(char: str) -> bool:
-    return (
-        unicodedata.category(char) == "Cf"
-        and char not in _ALLOWED_FORMAT_CHARACTERS
+def _check_leading_phrasing(text: str) -> list[QueryLintFinding]:
+    requests = filter(_names_a_diagnosis, _PLEASE_DOCUMENT_RE.finditer(text))
+    return _findings(
+        _AGREEMENT_RE.finditer(text),
+        RULE_LEADING_PHRASING,
+        ERROR,
+        "query asks the provider to agree with a stated conclusion",
+    ) + _findings(
+        requests,
+        RULE_LEADING_PHRASING,
+        ERROR,
+        "query asks the provider to document a stated diagnosis",
     )
 
 
-def _is_edge_whitespace(char: str) -> bool:
-    # Whitespace-class control codes (e.g. U+001F) belong to the control rule.
-    return char.isspace() and not _is_disallowed_control(char)
+def _offers_other_options(question: str, following: str) -> bool:
+    """Return whether a question offers any answer besides yes and no."""
+
+    if _OR_RE.search(_YES_OR_NO_RE.sub(" ", question)):
+        return True
+    if _OTHER_OPTION_RE.search(following):
+        return True
+    return any(
+        not _YES_NO_ITEM_RE.match(item["item"])
+        for item in _LIST_ITEM_RE.finditer(following)
+    )
 
 
-def _check_empty_query(text: str) -> list[QueryLintFinding]:
-    """Empty or whitespace-only queries retrieve nothing meaningful."""
-
-    if text and not text.isspace():
-        return []
-    return [
-        QueryLintFinding(
-            rule_id=RULE_EMPTY_QUERY,
-            severity=ERROR,
-            start=0,
-            end=len(text),
-            message="query is empty or contains only whitespace",
-        )
-    ]
-
-
-def _check_control_characters(text: str) -> list[QueryLintFinding]:
-    """C0/C1 control characters are invisible corruption, not clinical text."""
-
-    return [
-        QueryLintFinding(
-            rule_id=RULE_CONTROL_CHARACTER,
-            severity=ERROR,
-            start=start,
-            end=end,
-            message="query contains control characters",
-        )
-        for start, end in _runs(text, _is_disallowed_control)
-    ]
-
-
-def _check_invisible_characters(text: str) -> list[QueryLintFinding]:
-    """Zero-width and bidi format characters hide content and break matching."""
-
-    return [
-        QueryLintFinding(
-            rule_id=RULE_INVISIBLE_CHARACTER,
-            severity=WARNING,
-            start=start,
-            end=end,
-            message="query contains invisible formatting characters",
-        )
-        for start, end in _runs(text, _is_invisible_format)
-    ]
-
-
-def _check_quotes(text: str) -> list[QueryLintFinding]:
-    """Unclosed quotes usually mean a truncated or mis-built phrase query."""
-
+def _check_yes_no_questions(text: str) -> list[QueryLintFinding]:
     findings: list[QueryLintFinding] = []
-
-    straight = [index for index, char in enumerate(text) if char == _STRAIGHT_QUOTE]
-    if len(straight) % 2:
-        # Quotes pair left to right, so the last one is the unpaired one.
+    marks = [index for index, char in enumerate(text) if char == "?"]
+    for position, mark in enumerate(marks):
+        sentence_start = marks[position - 1] + 1 if position else 0
+        for boundary in _QUESTION_BREAK_RE.finditer(text, sentence_start, mark):
+            sentence_start = boundary.end()
+        sentence = text[sentence_start:mark]
+        opener = _YES_NO_OPENER_RE.search(sentence)
+        if opener is None or _WH_OPENER_RE.match(sentence):
+            continue
+        # Options for this question end where the next question begins.
+        next_mark = marks[position + 1] if position + 1 < len(marks) else len(text)
+        if _offers_other_options(sentence, text[mark + 1 : next_mark]):
+            continue
         findings.append(
             QueryLintFinding(
-                rule_id=RULE_UNBALANCED_QUOTE,
-                severity=WARNING,
-                start=straight[-1],
-                end=straight[-1] + 1,
-                message="double quote is not closed",
-            )
-        )
-
-    open_curly: list[int] = []
-    for index, char in enumerate(text):
-        if char == _CURLY_OPEN_QUOTE:
-            open_curly.append(index)
-        elif char == _CURLY_CLOSE_QUOTE:
-            if open_curly:
-                open_curly.pop()
-            else:
-                findings.append(
-                    QueryLintFinding(
-                        rule_id=RULE_UNBALANCED_QUOTE,
-                        severity=WARNING,
-                        start=index,
-                        end=index + 1,
-                        message="closing quote has no matching opening quote",
-                    )
-                )
-    findings.extend(
-        QueryLintFinding(
-            rule_id=RULE_UNBALANCED_QUOTE,
-            severity=WARNING,
-            start=index,
-            end=index + 1,
-            message="opening quote is not closed",
-        )
-        for index in open_curly
-    )
-    return findings
-
-
-def _check_brackets(text: str) -> list[QueryLintFinding]:
-    """Unbalanced brackets signal truncation or a broken boolean query."""
-
-    findings: list[QueryLintFinding] = []
-    stack: list[tuple[str, int]] = []
-    for index, char in enumerate(text):
-        if char in _OPENING_BRACKETS:
-            stack.append((char, index))
-        elif char in _BRACKET_PAIRS:
-            if stack and stack[-1][0] == _BRACKET_PAIRS[char]:
-                stack.pop()
-            else:
-                findings.append(
-                    QueryLintFinding(
-                        rule_id=RULE_UNBALANCED_BRACKET,
-                        severity=WARNING,
-                        start=index,
-                        end=index + 1,
-                        message="closing bracket has no matching opening bracket",
-                    )
-                )
-    findings.extend(
-        QueryLintFinding(
-            rule_id=RULE_UNBALANCED_BRACKET,
-            severity=WARNING,
-            start=index,
-            end=index + 1,
-            message="opening bracket is not closed",
-        )
-        for _, index in stack
-    )
-    return findings
-
-
-def _check_template_placeholders(text: str) -> list[QueryLintFinding]:
-    """An unrendered template field means the caller sent a template, not a query."""
-
-    return [
-        QueryLintFinding(
-            rule_id=RULE_TEMPLATE_PLACEHOLDER,
-            severity=ERROR,
-            start=match.start(),
-            end=match.end(),
-            message="query contains an unresolved template placeholder",
-        )
-        for match in _PLACEHOLDER_RE.finditer(text)
-    ]
-
-
-def _check_surrounding_whitespace(text: str) -> list[QueryLintFinding]:
-    """Edge whitespace is harmless but splits cache keys and exact-match lookups."""
-
-    if not text or text.isspace():
-        # Already reported by the empty-query rule.
-        return []
-    findings: list[QueryLintFinding] = []
-    # Scan inward from each edge; the text itself is never stripped or copied.
-    leading = 0
-    while leading < len(text) and _is_edge_whitespace(text[leading]):
-        leading += 1
-    if leading:
-        findings.append(
-            QueryLintFinding(
-                rule_id=RULE_SURROUNDING_WHITESPACE,
-                severity=INFO,
-                start=0,
-                end=leading,
-                message="query has leading whitespace",
-            )
-        )
-    trailing_start = len(text)
-    while trailing_start > leading and _is_edge_whitespace(text[trailing_start - 1]):
-        trailing_start -= 1
-    if trailing_start < len(text):
-        findings.append(
-            QueryLintFinding(
-                rule_id=RULE_SURROUNDING_WHITESPACE,
-                severity=INFO,
-                start=trailing_start,
-                end=len(text),
-                message="query has trailing whitespace",
+                RULE_YES_NO_WITHOUT_OPTIONS,
+                WARNING,
+                sentence_start + opener.start("opener"),
+                mark + 1,
+                "yes or no question offers no other options",
             )
         )
     return findings
 
 
 _CHECKS: tuple[Callable[[str], list[QueryLintFinding]], ...] = (
-    _check_empty_query,
-    _check_control_characters,
-    _check_invisible_characters,
-    _check_quotes,
-    _check_brackets,
-    _check_template_placeholders,
-    _check_surrounding_whitespace,
+    _check_payment_terms,
+    _check_leading_phrasing,
+    _check_yes_no_questions,
 )
 
 
 def lint_query_text(text: str) -> list[QueryLintFinding]:
-    """Report problems in clinical query text without modifying it.
-
-    The text is inspected exactly as given: it is never rewritten, normalised,
-    stripped, logged or stored, and findings carry offsets and fixed messages
-    rather than excerpts of the query.
+    """Report payment, leading and closed-question wording in a CDI query.
 
     Args:
-        text: The query string to check.
+        text: The query text to check. It is inspected exactly as given.
 
     Returns:
-        Findings ordered by ``start`` offset, then ``rule_id``, then ``end``.
-        A clean query yields an empty list.
+        Findings ordered by ``start``, then ``end``, then ``rule_id``. An empty
+        list means no rule matched, not that the query is compliant.
 
     Raises:
         TypeError: If ``text`` is not a string.
@@ -332,23 +239,19 @@ def lint_query_text(text: str) -> list[QueryLintFinding]:
         raise TypeError("text must be a string")
 
     findings = [finding for check in _CHECKS for finding in check(text)]
-    findings.sort(key=lambda finding: (finding.start, finding.rule_id, finding.end))
+    findings.sort(key=lambda finding: (finding.start, finding.end, finding.rule_id))
     return findings
 
 
 __all__ = [
     "ERROR",
     "WARNING",
-    "INFO",
     "Severity",
     "QUERY_LINT_RULE_IDS",
-    "RULE_EMPTY_QUERY",
-    "RULE_CONTROL_CHARACTER",
-    "RULE_INVISIBLE_CHARACTER",
-    "RULE_UNBALANCED_QUOTE",
-    "RULE_UNBALANCED_BRACKET",
-    "RULE_TEMPLATE_PLACEHOLDER",
-    "RULE_SURROUNDING_WHITESPACE",
+    "QUERY_LINT_RULE_SET_VERSION",
+    "RULE_LEADING_PHRASING",
+    "RULE_PAYMENT_TERM",
+    "RULE_YES_NO_WITHOUT_OPTIONS",
     "QueryLintFinding",
     "lint_query_text",
 ]
